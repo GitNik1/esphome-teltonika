@@ -1,0 +1,106 @@
+# Compile-Test: alle Plattformen der Komponente auf ESP32/IDF
+esphome:
+  name: teltonika-test
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+external_components:
+  - source:
+      type: local
+      path: ../components
+    components: [teltonika_rut]
+
+uart:
+  id: uart_rs485
+  tx_pin: GPIO17
+  rx_pin: GPIO16
+  baud_rate: 9600
+
+modbus:
+  id: modbus_bus
+  uart_id: uart_rs485
+
+teltonika_rut:
+  id: rut976
+  modbus_id: modbus_bus
+  address: 1
+  update_interval: 30s
+
+sensor:
+  - platform: teltonika_rut
+    teltonika_rut_id: rut976
+    uptime:
+      name: "RUT Uptime"
+    signal_strength:
+      name: "RUT Signal"
+    temperature:
+      name: "RUT Temperatur"
+    analog_input:
+      name: "RUT Analogeingang"
+    active_sim:
+      name: "RUT aktive SIM"
+    gps_latitude:
+      name: "RUT GPS Breite"
+    gps_longitude:
+      name: "RUT GPS Laenge"
+    gps_speed:
+      name: "RUT GPS Geschwindigkeit"
+    gps_satellites:
+      name: "RUT GPS Satelliten"
+    gps_accuracy:
+      name: "RUT GPS Genauigkeit"
+    data_rx_today:
+      name: "RUT Daten RX heute"
+    data_tx_today:
+      name: "RUT Daten TX heute"
+    data_rx_month:
+      name: "RUT Daten RX Monat"
+    data_tx_month:
+      name: "RUT Daten TX Monat"
+
+text_sensor:
+  - platform: teltonika_rut
+    teltonika_rut_id: rut976
+    network_operator:
+      name: "RUT Netzbetreiber"
+    network_type:
+      name: "RUT Netztyp"
+    wan_ip:
+      name: "RUT WAN IP"
+
+binary_sensor:
+  - platform: teltonika_rut
+    teltonika_rut_id: rut976
+    digital_input:
+      name: "RUT Digitaleingang"
+    isolated_input:
+      name: "RUT isolierter Eingang"
+
+switch:
+  - platform: teltonika_rut
+    teltonika_rut_id: rut976
+    output:
+      name: "RUT Ausgang DOUT1"
+    relay:
+      name: "RUT Relais DOUT2"
+    wifi:
+      name: "RUT WLAN"
+    mobile_data:
+      name: "RUT Mobile Daten"
+
+button:
+  - platform: teltonika_rut
+    teltonika_rut_id: rut976
+    reboot:
+      name: "RUT Neustart"
+    use_sim_1:
+      name: "RUT SIM 1"
+    use_sim_2:
+      name: "RUT SIM 2"
+    toggle_sim:
+      name: "RUT SIM wechseln"
