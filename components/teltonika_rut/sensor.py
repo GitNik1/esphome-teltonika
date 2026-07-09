@@ -6,6 +6,7 @@ from esphome.const import (
     DEVICE_CLASS_DURATION,
     DEVICE_CLASS_SIGNAL_STRENGTH,
     DEVICE_CLASS_TEMPERATURE,
+    DEVICE_CLASS_TIMESTAMP,
     ENTITY_CATEGORY_DIAGNOSTIC,
     STATE_CLASS_MEASUREMENT,
     STATE_CLASS_TOTAL_INCREASING,
@@ -78,35 +79,30 @@ TYPES = {
         state_class=STATE_CLASS_MEASUREMENT,
         icon="mdi:crosshairs-gps",
     ),
-    "data_rx_today": sensor.sensor_schema(
-        unit_of_measurement="B",
+    "router_time": sensor.sensor_schema(
         accuracy_decimals=0,
-        device_class=DEVICE_CLASS_DATA_SIZE,
-        state_class=STATE_CLASS_TOTAL_INCREASING,
-        icon="mdi:download",
-    ),
-    "data_tx_today": sensor.sensor_schema(
-        unit_of_measurement="B",
-        accuracy_decimals=0,
-        device_class=DEVICE_CLASS_DATA_SIZE,
-        state_class=STATE_CLASS_TOTAL_INCREASING,
-        icon="mdi:upload",
-    ),
-    "data_rx_month": sensor.sensor_schema(
-        unit_of_measurement="B",
-        accuracy_decimals=0,
-        device_class=DEVICE_CLASS_DATA_SIZE,
-        state_class=STATE_CLASS_TOTAL_INCREASING,
-        icon="mdi:download",
-    ),
-    "data_tx_month": sensor.sensor_schema(
-        unit_of_measurement="B",
-        accuracy_decimals=0,
-        device_class=DEVICE_CLASS_DATA_SIZE,
-        state_class=STATE_CLASS_TOTAL_INCREASING,
-        icon="mdi:upload",
+        device_class=DEVICE_CLASS_TIMESTAMP,
+        entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+        icon="mdi:clock-outline",
     ),
 }
+
+
+def _data_schema(direction):
+    return sensor.sensor_schema(
+        unit_of_measurement="B",
+        accuracy_decimals=0,
+        device_class=DEVICE_CLASS_DATA_SIZE,
+        state_class=STATE_CLASS_TOTAL_INCREASING,
+        icon="mdi:download" if direction == "rx" else "mdi:upload",
+    )
+
+
+# Datenzaehler SIM1/SIM2: heute, Woche, Monat, letzte 24h, jeweils RX/TX
+for _sim in ("", "_sim2"):
+    for _period in ("today", "week", "month", "24h"):
+        for _direction in ("rx", "tx"):
+            TYPES[f"data_{_direction}_{_period}{_sim}"] = _data_schema(_direction)
 
 CONFIG_SCHEMA = cv.Schema(
     {

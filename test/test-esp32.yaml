@@ -30,6 +30,7 @@ teltonika_rut:
   modbus_id: modbus_bus
   address: 1
   update_interval: 30s
+  slow_update_interval: 5min
 
 sensor:
   - platform: teltonika_rut
@@ -62,6 +63,32 @@ sensor:
       name: "RUT Daten RX Monat"
     data_tx_month:
       name: "RUT Daten TX Monat"
+    data_rx_week:
+      name: "RUT Daten RX Woche"
+    data_tx_week:
+      name: "RUT Daten TX Woche"
+    data_rx_24h:
+      name: "RUT Daten RX 24h"
+    data_tx_24h:
+      name: "RUT Daten TX 24h"
+    data_rx_today_sim2:
+      name: "RUT Daten RX heute SIM2"
+    data_tx_today_sim2:
+      name: "RUT Daten TX heute SIM2"
+    data_rx_week_sim2:
+      name: "RUT Daten RX Woche SIM2"
+    data_tx_week_sim2:
+      name: "RUT Daten TX Woche SIM2"
+    data_rx_month_sim2:
+      name: "RUT Daten RX Monat SIM2"
+    data_tx_month_sim2:
+      name: "RUT Daten TX Monat SIM2"
+    data_rx_24h_sim2:
+      name: "RUT Daten RX 24h SIM2"
+    data_tx_24h_sim2:
+      name: "RUT Daten TX 24h SIM2"
+    router_time:
+      name: "RUT Zeit"
 
 text_sensor:
   - platform: teltonika_rut
@@ -72,6 +99,20 @@ text_sensor:
       name: "RUT Netztyp"
     wan_ip:
       name: "RUT WAN IP"
+    network_registration:
+      name: "RUT Netzregistrierung"
+    imei:
+      name: "RUT IMEI"
+    imsi:
+      name: "RUT IMSI"
+    gps_position:
+      name: "RUT GPS Position"
+
+select:
+  - platform: teltonika_rut
+    teltonika_rut_id: rut976
+    active_sim:
+      name: "RUT SIM"
 
 binary_sensor:
   - platform: teltonika_rut
@@ -104,3 +145,10 @@ button:
       name: "RUT SIM 2"
     toggle_sim:
       name: "RUT SIM wechseln"
+  - platform: template
+    name: "RUT SMS Test"
+    on_press:
+      - teltonika_rut.send_sms:
+          id: rut976
+          phone: "+491700000000"
+          message: !lambda 'return "Testnachricht vom ESP";'

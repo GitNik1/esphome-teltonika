@@ -1,5 +1,6 @@
 #pragma once
 
+#include "esphome/core/automation.h"
 #include "esphome/core/component.h"
 #include "esphome/core/helpers.h"
 #include "esphome/components/modbus/modbus.h"
@@ -8,8 +9,10 @@
 #include "esphome/components/binary_sensor/binary_sensor.h"
 #include "esphome/components/switch/switch.h"
 #include "esphome/components/button/button.h"
+#include "esphome/components/select/select.h"
 
 #include <map>
+#include <string>
 #include <vector>
 
 namespace esphome {
@@ -18,23 +21,33 @@ namespace teltonika_rut {
 // Register-Bloecke; Adressen sind On-Wire-Adressen (= Teltonika-Registernummer - 1)
 enum class Block : uint8_t {
   SYSTEM = 0,        // 1: Uptime u32, 3: RSSI i32 (dBm), 5: Temperatur i32 (0.1 °C)
+  NETWORK_REG,       // 103: Netzregistrierung, ASCII, 16 Register
   NETWORK_OPERATOR,  // 23: ASCII, 16 Register
   NETWORK_TYPE,      // 119: ASCII, 16 Register
   INPUTS,            // 135: DIN u32, 137: ISO-IN u32, 139: WAN-IP u32, 141: AIN u32
   GPS_POS,           // 143: Breite f32, 145: Laenge f32
-  GPS_INFO,          // 179: Geschwindigkeit f32, 181: Satelliten u32, 183: Genauigkeit f32
-  DATA_TODAY,        // 185: RX u32, 187: TX u32 (SIM1, heute)
-  DATA_MONTH,        // 193: RX u32, 195: TX u32 (SIM1, aktueller Monat)
+  GPS_INFO,          // 179: Geschwindigkeit f32/u32, 181: Satelliten u32, 183: Genauigkeit f32
+  DATA_SIM1,         // 185..200: RX/TX heute, Woche, Monat, 24h (je u32, Bytes)
+  DATA_SIM2,         // 300..315: RX/TX heute, Woche, Monat, 24h (je u32, Bytes)
   OUTPUTS,           // 201: DOUT1 u16, 202: Relais u16
-  SIM,               // 205: aktive SIM u16
+  SIM,               // 205: aktive SIM u16 (1/2, schreibbar: 1/2/0=wechseln)
+  IMEI,              // 328: Modem-ID/IMEI, ASCII, 8 Register
+  IMSI,              // 348: ASCII, 16 Register
+  TIME,              // 364: Unix-Timestamp u32
+  WRITE,             // Platzhalter fuer Schreibzugriffe
 };
 
+static const uint16_t REG_SIM_SELECT = 205;
+static const uint16_t REG_SMS_TRIGGER = 396;
+static const uint16_t REG_SMS_CONTENT = 397;  // 10 Register Rufnummer + 80 Register Text
+
 struct Request {
-  bool write;
-  Block block;
-  uint16_t addr;
-  uint16_t count;  // Anzahl Register (nur read)
-  uint16_t value;  // Schreibwert (nur write)
+  bool write{false};
+  Block block{Block::WRITE};
+  uint16_t addr{0};
+  uint16_t count{0};             // Anzahl Register (read bzw. FC16-write)
+  uint16_t value{0};             // Schreibwert (FC6)
+  std::vector<uint8_t> payload;  // FC16-Payload, sonst leer
 };
 
 class TeltonikaRUT : public PollingComponent, public modbus::ModbusDevice {
@@ -49,14 +62,31 @@ class TeltonikaRUT : public PollingComponent, public modbus::ModbusDevice {
   SUB_SENSOR(gps_speed)
   SUB_SENSOR(gps_satellites)
   SUB_SENSOR(gps_accuracy)
+  SUB_SENSOR(router_time)
   SUB_SENSOR(data_rx_today)
   SUB_SENSOR(data_tx_today)
+  SUB_SENSOR(data_rx_week)
+  SUB_SENSOR(data_tx_week)
   SUB_SENSOR(data_rx_month)
   SUB_SENSOR(data_tx_month)
+  SUB_SENSOR(data_rx_24h)
+  SUB_SENSOR(data_tx_24h)
+  SUB_SENSOR(data_rx_today_sim2)
+  SUB_SENSOR(data_tx_today_sim2)
+  SUB_SENSOR(data_rx_week_sim2)
+  SUB_SENSOR(data_tx_week_sim2)
+  SUB_SENSOR(data_rx_month_sim2)
+  SUB_SENSOR(data_tx_month_sim2)
+  SUB_SENSOR(data_rx_24h_sim2)
+  SUB_SENSOR(data_tx_24h_sim2)
 
   SUB_TEXT_SENSOR(network_operator)
   SUB_TEXT_SENSOR(network_type)
+  SUB_TEXT_SENSOR(network_registration)
   SUB_TEXT_SENSOR(wan_ip)
+  SUB_TEXT_SENSOR(imei)
+  SUB_TEXT_SENSOR(imsi)
+  SUB_TEXT_SENSOR(gps_position)
 
   SUB_BINARY_SENSOR(digital_input)
   SUB_BINARY_SENSOR(isolated_input)
@@ -69,20 +99,36 @@ class TeltonikaRUT : public PollingComponent, public modbus::ModbusDevice {
   void on_modbus_data(const std::vector<uint8_t> &data) override;
   void on_modbus_error(uint8_t function_code, uint8_t exception_code) override;
 
+  void set_slow_update_interval(uint32_t ms) { this->slow_update_interval_ = ms; }
+  void set_sim_select(select::Select *sel) { this->sim_select_ = sel; }
   // Schalter, deren Zustand aus dem OUTPUTS-Block zurueckgelesen wird (Register 201/202)
   void register_state_switch(uint16_t reg, switch_::Switch *sw) { this->state_switches_[reg] = sw; }
-  // FC6-Schreibzugriff einreihen (von Switches/Buttons genutzt)
+
+  // FC6-Schreibzugriff einreihen (von Switches/Buttons/Select genutzt)
   void queue_write(uint16_t reg, uint16_t value);
+  // SMS ueber den Router verschicken: Inhalt (FC16) + Trigger (FC6)
+  void send_sms(const std::string &phone, const std::string &message);
 
  protected:
   void enqueue_read_(Block block, uint16_t addr, uint16_t count);
   void send_next_();
   void parse_read_(const Request &req, const std::vector<uint8_t> &data);
+  void publish_text_(text_sensor::TextSensor *ts, const std::string &value);
+  void handle_failure_(bool responded);
+  // Schreibzugriffe vor wartende Lesezugriffe, aber hinter die laufende Anfrage
+  size_t priority_pos_() const { return (this->busy_ && !this->queue_.empty()) ? 1 : 0; }
 
   std::vector<Request> queue_;
   std::map<uint16_t, switch_::Switch *> state_switches_;
+  select::Select *sim_select_{nullptr};
+  uint32_t slow_update_interval_{300000};
+  uint32_t last_slow_poll_{0};
+  bool slow_polled_once_{false};
+  bool imei_read_{false};
   bool busy_{false};
   uint32_t last_send_{0};
+  uint8_t attempts_{0};        // Sendeversuche der aktuellen Anfrage
+  uint8_t failed_requests_{0};  // aufeinanderfolgende endgueltig verworfene Anfragen
 };
 
 class TeltonikaSwitch : public switch_::Switch, public Parented<TeltonikaRUT> {
@@ -108,6 +154,22 @@ class TeltonikaButton : public button::Button, public Parented<TeltonikaRUT> {
 
   uint16_t register_{0};
   uint16_t value_{1};
+};
+
+class TeltonikaSimSelect : public select::Select, public Parented<TeltonikaRUT> {
+ protected:
+  void control(const std::string &value) override {
+    this->parent_->queue_write(REG_SIM_SELECT, value == "SIM 2" ? 2 : 1);
+    this->publish_state(value);
+  }
+};
+
+template<typename... Ts> class SendSmsAction : public Action<Ts...>, public Parented<TeltonikaRUT> {
+ public:
+  TEMPLATABLE_VALUE(std::string, phone)
+  TEMPLATABLE_VALUE(std::string, message)
+
+  void play(Ts... x) override { this->parent_->send_sms(this->phone_.value(x...), this->message_.value(x...)); }
 };
 
 }  // namespace teltonika_rut

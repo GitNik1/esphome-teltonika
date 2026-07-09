@@ -1,9 +1,20 @@
 # esphome-teltonika
 
+![Build](https://github.com/GitNik1/esphome-teltonika/actions/workflows/build.yml/badge.svg)
+
 ESPHome External Component `teltonika_rut` — liest einen **Teltonika RUT-Router (z. B. RUT976)**
-über **RS485 / Modbus RTU** aus und kann Einstellungen schreiben (Ausgänge, WLAN, SIM, Reboot).
+über **RS485 / Modbus RTU** aus und kann Einstellungen schreiben (Ausgänge, WLAN, SIM, Reboot)
+sowie **SMS über den Router verschicken**.
 
 Der Router arbeitet dabei als **Modbus Serial Server (RTU-Slave)**, der ESP als Master.
+Das Register-Mapping entspricht dem RutOS-Standard der RUT9xx-Serie und sollte auch auf
+RUTX-Geräten funktionieren (gleiche Modbus-Tabelle, ungetestet).
+
+**Robustheit:** Jede Leseanfrage wird bei Timeout einmal wiederholt; antwortet der Router
+dreimal in Folge gar nicht, geht die Komponente in den Warning-Status (in HA sichtbar).
+Selten veränderliche Werte (Netzinfos, Datenzähler, IMSI) werden nur alle
+`slow_update_interval` gelesen, die IMEI nur einmal. Textsensoren publizieren nur bei
+Änderung.
 
 ## Voraussetzungen am Router (RutOS)
 
@@ -52,7 +63,8 @@ teltonika_rut:
   id: rut976
   modbus_id: modbus_bus
   address: 1
-  update_interval: 30s
+  update_interval: 30s        # schnelle Werte: Signal, GPS, I/O, SIM
+  slow_update_interval: 5min  # langsame Werte: Netzinfos, Datenzaehler, IMSI
 
 sensor:
   - platform: teltonika_rut
@@ -83,6 +95,10 @@ sensor:
       name: "RUT Daten RX Monat"
     data_tx_month:
       name: "RUT Daten TX Monat"
+    # weitere Zaehler: data_rx_week/-_tx_week, data_rx_24h/-_tx_24h,
+    # alle auch fuer SIM2 mit Suffix _sim2 (z. B. data_rx_month_sim2)
+    router_time:
+      name: "RUT Zeit"        # Unix-Timestamp der Router-Uhr (float-Aufloesung ~2 min)
     analog_input:
       name: "RUT Analogeingang"
 
@@ -95,6 +111,20 @@ text_sensor:
       name: "RUT Netztyp"
     wan_ip:
       name: "RUT WAN IP"
+    network_registration:
+      name: "RUT Netzregistrierung"
+    imei:
+      name: "RUT IMEI"
+    imsi:
+      name: "RUT IMSI"
+    gps_position:
+      name: "RUT GPS Position"   # "lat,lon" — direkt fuer HA device_tracker nutzbar
+
+select:
+  - platform: teltonika_rut
+    teltonika_rut_id: rut976
+    active_sim:
+      name: "RUT SIM"            # SIM 1 / SIM 2, mit Zustands-Ruecklesen
 
 binary_sensor:
   - platform: teltonika_rut
@@ -130,6 +160,36 @@ button:
 Alle Sensoren/Schalter sind optional — abgefragt werden nur die Registerblöcke,
 für die auch etwas konfiguriert ist.
 
+## SMS über den Router verschicken
+
+Der RUT kann per Modbus SMS senden — als ESPHome-Aktion in jeder Automation nutzbar,
+auch ohne Internet (z. B. Alarm aus dem Camper):
+
+```yaml
+on_...:
+  - teltonika_rut.send_sms:
+      id: rut976
+      phone: "+491701234567"
+      message: !lambda 'return "Batterie niedrig: " + to_string(id(batt).state) + " V";'
+```
+
+Rufnummer max. 20 Zeichen, Text max. 160 Zeichen (ASCII). Intern wird der Inhalt per
+FC16 in die Register 398 ff. geschrieben und der Versand über Register 397 ausgelöst.
+
+## GPS als device_tracker in Home Assistant
+
+Der Textsensor `gps_position` liefert `"lat,lon"`. In HA daraus einen Tracker machen:
+
+```yaml
+# HA configuration.yaml
+device_tracker:
+  - platform: see  # oder via Automation device_tracker.see mit gps: aus dem Sensor
+```
+
+Einfachste Variante: eine HA-Automation, die bei Änderung von
+`sensor.rut_gps_position` den Dienst `device_tracker.see` mit den gesplitteten
+Koordinaten aufruft.
+
 ## Register-Mapping (Teltonika-Registernummern)
 
 | Wert | Register | Typ |
@@ -152,10 +212,28 @@ für die auch etwas konfiguriert ist.
 | Aktive SIM (Status), SIM wählen | 206 | u16 |
 | Reboot | 207 | u16, Wert 1 |
 
+Weitere gelesene Register: Netzregistrierung (104), IMEI/Modem-ID (329), IMSI (349),
+Unix-Zeit (365), Datenzähler Woche/24h SIM1 (190–200) und SIM2 (301–316).
+
 Hinweis: Das Mapping entspricht dem RUT9xx-/RutOS-Standard
 ([Teltonika-Wiki: RUT976 Modbus](https://wiki.teltonika-networks.com/view/RUT976_Modbus)).
-Je nach Firmware-Stand können einzelne Register abweichen — bei unplausiblen Werten
-die Registertabelle der installierten RutOS-Version prüfen.
+Ein Firmware-Versions-Register gibt es nicht; wo Firmwares sich unterscheiden
+(GPS-Geschwindigkeit float vs. integer), erkennt die Komponente das Format automatisch
+anhand des Wertes. Datenzähler sind laut Wiki in Bytes. Bei unplausiblen Werten die
+Registertabelle der installierten RutOS-Version prüfen.
+
+## Troubleshooting
+
+- **Gar keine Antwort** (Log: `Keine Antwort vom RUT`): A/B vertauscht? D_P/R_P- und
+  D_N/R_N-Brücken gesetzt (2-Draht)? Slave-ID im Router = `address` in der Config?
+  Baudrate/Parität identisch? Modbus Serial Server im Router überhaupt aktiviert?
+- **Sporadische Timeouts**: Terminierung (120 Ω an beiden Enden) und verdrilltes Kabel
+  prüfen; bei langen Leitungen Baudrate senken.
+- **Exception-Fehler im Log**: Das Register existiert auf der Firmware nicht — den
+  betreffenden Sensor aus der Config nehmen.
+- Der Router hat auch einen **Modbus-TCP-Server** — wer ihn ohnehin im LAN erreichbar
+  hat, kann ihn direkt mit der HA-Modbus-Integration abfragen. Der Mehrwert dieser
+  Komponente ist die drahtgebundene RS485-Abfrage ohne Netzwerkverbindung.
 
 ## Lizenz
 
