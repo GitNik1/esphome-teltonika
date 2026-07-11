@@ -169,7 +169,7 @@ template<typename... Ts> class SendSmsAction : public Action<Ts...>, public Pare
   TEMPLATABLE_VALUE(std::string, phone)
   TEMPLATABLE_VALUE(std::string, message)
 
-  void play(Ts... x) override { this->parent_->send_sms(this->phone_.value(x...), this->message_.value(x...)); }
+  void play(const Ts &...x) override { this->parent_->send_sms(this->phone_.value(x...), this->message_.value(x...)); }
 };
 
 }  // namespace teltonika_rut

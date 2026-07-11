@@ -89,6 +89,19 @@ sensor:
       name: "RUT Daten TX 24h SIM2"
     router_time:
       name: "RUT Zeit"
+  # send_sms aus einem Trigger mit Parametern: on_value liefert ein float x
+  # (nicht-leeres Ts) -> instanziiert SendSmsAction<float> und deckt damit die
+  # play(const Ts &...)-Signatur ab. Der leere on_press-Trigger des Template-
+  # Buttons unten tut das nicht.
+  - platform: template
+    name: "RUT SMS Trigger Test"
+    lambda: "return 0;"
+    update_interval: never
+    on_value:
+      - teltonika_rut.send_sms:
+          id: rut976
+          phone: "+491700000000"
+          message: !lambda 'return "Wert: " + to_string(x);'
 
 text_sensor:
   - platform: teltonika_rut
