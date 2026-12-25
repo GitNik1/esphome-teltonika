@@ -11,8 +11,9 @@
 #include "esphome/components/button/button.h"
 #include "esphome/components/select/select.h"
 
-#include <map>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace esphome {
@@ -38,6 +39,7 @@ enum class Block : uint8_t {
 };
 
 static const uint16_t REG_SIM_SELECT = 205;
+static const uint16_t REG_REBOOT = 206;
 static const uint16_t REG_SMS_TRIGGER = 396;
 static const uint16_t REG_SMS_CONTENT = 397;  // 10 Register Rufnummer + 80 Register Text
 
@@ -45,12 +47,14 @@ struct Request {
   bool write{false};
   Block block{Block::WRITE};
   uint16_t addr{0};
-  uint16_t count{0};             // Anzahl Register (read bzw. FC16-write)
-  uint16_t value{0};             // Schreibwert (FC6)
-  std::vector<uint8_t> payload;  // FC16-Payload, sonst leer
+  uint16_t count{0};              // Anzahl zu lesender Register
+  uint16_t value{0};              // Schreibwert (FC6)
+  std::vector<uint16_t> payload;  // Registerwerte fuer FC16, sonst leer
+  bool retry{true};               // bei Timeout wiederholen (nur, wenn doppeltes Ausfuehren harmlos ist)
+  bool needs_previous{false};     // entfaellt, wenn die vorherige Anfrage scheitert (SMS-Trigger)
 };
 
-class TeltonikaRUT : public PollingComponent, public modbus::ModbusDevice {
+class TeltonikaRUT : public PollingComponent, public modbus::ModbusClientDevice {
  public:
   SUB_SENSOR(uptime)
   SUB_SENSOR(signal_strength)
@@ -90,19 +94,23 @@ class TeltonikaRUT : public PollingComponent, public modbus::ModbusDevice {
 
   SUB_BINARY_SENSOR(digital_input)
   SUB_BINARY_SENSOR(isolated_input)
+  SUB_BINARY_SENSOR(connected)
 
   void update() override;
   void loop() override;
   void dump_config() override;
   float get_setup_priority() const override { return setup_priority::DATA; }
 
-  void on_modbus_data(const std::vector<uint8_t> &data) override;
-  void on_modbus_error(uint8_t function_code, uint8_t exception_code) override;
+  // Der Modbus-Hub meldet jede angenommene Anfrage mit genau einem dieser Aufrufe ab
+  void on_response(std::span<const uint8_t> request_pdu, std::span<const uint8_t> response_pdu) override;
+  void on_error(std::span<const uint8_t> request_pdu, modbus::ExceptionCode exception_code) override;
+  bool on_no_response(std::span<const uint8_t> request_pdu) override;
+  void on_not_sent(std::span<const uint8_t> request_pdu) override;
 
   void set_slow_update_interval(uint32_t ms) { this->slow_update_interval_ = ms; }
   void set_sim_select(select::Select *sel) { this->sim_select_ = sel; }
-  // Schalter, deren Zustand aus dem OUTPUTS-Block zurueckgelesen wird (Register 201/202)
-  void register_state_switch(uint16_t reg, switch_::Switch *sw) { this->state_switches_[reg] = sw; }
+  // Schalter bekommen ihren Zustand nach bestaetigtem Schreibzugriff, 201/202 zusaetzlich per Ruecklesen
+  void register_state_switch(uint16_t reg, switch_::Switch *sw) { this->state_switches_.emplace_back(reg, sw); }
 
   // FC6-Schreibzugriff einreihen (von Switches/Buttons/Select genutzt)
   void queue_write(uint16_t reg, uint16_t value);
@@ -111,23 +119,35 @@ class TeltonikaRUT : public PollingComponent, public modbus::ModbusDevice {
 
  protected:
   void enqueue_read_(Block block, uint16_t addr, uint16_t count);
+  void enqueue_write_(Request req);
   void send_next_();
-  void parse_read_(const Request &req, const std::vector<uint8_t> &data);
+  void parse_read_(const Request &req, std::span<const uint8_t> data);
   void publish_text_(text_sensor::TextSensor *ts, const std::string &value);
-  void handle_failure_(bool responded);
-  // Schreibzugriffe vor wartende Lesezugriffe, aber hinter die laufende Anfrage
-  size_t priority_pos_() const { return (this->busy_ && !this->queue_.empty()) ? 1 : 0; }
+  void publish_switch_(uint16_t reg, bool state);
+  void publish_sim_(uint16_t sim);
+  bool has_state_switch_(uint16_t reg) const;
+  // Gehoert die Rueckmeldung des Hubs zur laufenden Anfrage (vorderster Eintrag)?
+  bool is_current_(std::span<const uint8_t> request_pdu) const;
+  // Laufende Anfrage abschliessen und aus der Queue nehmen
+  Request finish_current_();
+  // Gescheiterten Schreibzugriff melden, abhaengige Folgeanfrage verwerfen
+  void write_failed_(const Request &req);
+  void handle_online_();
+  void handle_no_response_();
+  // Messwerte auf unbekannt setzen, damit HA bei Ausfall keine alten Werte zeigt
+  void invalidate_states_();
 
+  // Vorn die laufende Anfrage (falls busy_), dann Schreib-, dann Lesezugriffe
   std::vector<Request> queue_;
-  std::map<uint16_t, switch_::Switch *> state_switches_;
+  std::vector<std::pair<uint16_t, switch_::Switch *>> state_switches_;
   select::Select *sim_select_{nullptr};
   uint32_t slow_update_interval_{300000};
   uint32_t last_slow_poll_{0};
   bool slow_polled_once_{false};
   bool imei_read_{false};
-  bool busy_{false};
-  uint32_t last_send_{0};
-  uint8_t attempts_{0};        // Sendeversuche der aktuellen Anfrage
+  bool busy_{false};            // vorderste Anfrage liegt beim Modbus-Hub
+  bool offline_{false};         // Router antwortet anhaltend nicht
+  uint8_t attempts_{0};         // unbeantwortete Versuche der aktuellen Anfrage
   uint8_t failed_requests_{0};  // aufeinanderfolgende endgueltig verworfene Anfragen
 };
 
@@ -136,10 +156,8 @@ class TeltonikaSwitch : public switch_::Switch, public Parented<TeltonikaRUT> {
   void set_write_register(uint16_t reg) { this->register_ = reg; }
 
  protected:
-  void write_state(bool state) override {
-    this->parent_->queue_write(this->register_, state ? 1 : 0);
-    this->publish_state(state);
-  }
+  // Der Zustand wird erst veroeffentlicht, wenn der Router den Schreibzugriff bestaetigt hat
+  void write_state(bool state) override { this->parent_->queue_write(this->register_, state ? 1 : 0); }
 
   uint16_t register_{0};
 };
@@ -158,9 +176,9 @@ class TeltonikaButton : public button::Button, public Parented<TeltonikaRUT> {
 
 class TeltonikaSimSelect : public select::Select, public Parented<TeltonikaRUT> {
  protected:
+  // Auch hier: Zustand erst nach Bestaetigung durch den Router
   void control(const std::string &value) override {
     this->parent_->queue_write(REG_SIM_SELECT, value == "SIM 2" ? 2 : 1);
-    this->publish_state(value);
   }
 };
 

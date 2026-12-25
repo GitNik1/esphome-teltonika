@@ -88,12 +88,15 @@ TYPES = {
 }
 
 
-def _data_schema(direction):
+def _data_schema(direction, period):
     return sensor.sensor_schema(
         unit_of_measurement="B",
         accuracy_decimals=0,
         device_class=DEVICE_CLASS_DATA_SIZE,
-        state_class=STATE_CLASS_TOTAL_INCREASING,
+        # 24h ist ein gleitendes Fenster und sinkt auch: total_increasing wuerde HA als Reset werten
+        state_class=STATE_CLASS_MEASUREMENT
+        if period == "24h"
+        else STATE_CLASS_TOTAL_INCREASING,
         icon="mdi:download" if direction == "rx" else "mdi:upload",
     )
 
@@ -102,7 +105,9 @@ def _data_schema(direction):
 for _sim in ("", "_sim2"):
     for _period in ("today", "week", "month", "24h"):
         for _direction in ("rx", "tx"):
-            TYPES[f"data_{_direction}_{_period}{_sim}"] = _data_schema(_direction)
+            TYPES[f"data_{_direction}_{_period}{_sim}"] = _data_schema(
+                _direction, _period
+            )
 
 CONFIG_SCHEMA = cv.Schema(
     {

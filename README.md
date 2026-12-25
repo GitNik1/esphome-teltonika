@@ -10,8 +10,18 @@ Der Router arbeitet dabei als **Modbus Serial Server (RTU-Slave)**, der ESP als 
 Das Register-Mapping entspricht dem RutOS-Standard der RUT9xx-Serie und sollte auch auf
 RUTX-Geräten funktionieren (gleiche Modbus-Tabelle, ungetestet).
 
-**Robustheit:** Jede Leseanfrage wird bei Timeout einmal wiederholt; antwortet der Router
-dreimal in Folge gar nicht, geht die Komponente in den Warning-Status (in HA sichtbar).
+Benötigt **ESPHome 2026.8.0 oder neuer** (Modbus-Client-API).
+
+**Robustheit:** Anfragen werden bei Timeout einmal wiederholt (außer Neustart, SIM-Wechsel per
+`toggle_sim` und SMS-Versand, die sonst doppelt laufen könnten). Bleiben drei Anfragen in Folge
+unbeantwortet, gilt der Router als offline: Der Binary-Sensor `connected` geht auf „getrennt“,
+Messwerte und Eingänge werden in HA „unbekannt“. Textsensoren, Schalter und die SIM-Auswahl
+behalten ihren letzten Stand. Sobald der Router wieder antwortet, werden alle Werte neu gelesen.
+
+Schalter und SIM-Auswahl ändern ihren Zustand erst, wenn der Router den Schreibbefehl bestätigt
+hat (typisch nach ein bis zwei Sekunden). Schlägt das Schreiben fehl, bleibt der alte Zustand
+stehen und im Log erscheint ein Fehler.
+
 Selten veränderliche Werte (Netzinfos, Datenzähler, IMSI) werden nur alle
 `slow_update_interval` gelesen, die IMEI nur einmal. Textsensoren publizieren nur bei
 Änderung.
@@ -22,7 +32,8 @@ Selten veränderliche Werte (Netzinfos, Datenzähler, IMSI) werden nur alle
 
 - **Enable**: an
 - **Device**: RS485
-- **Slave ID**: 1 (muss zu `address` in der ESPHome-Config passen; ID 0 = antwortet auf alles)
+- **Slave ID**: 1 (muss zu `address` in der ESPHome-Config passen; ID 0 = antwortet auf alles,
+  `address` selbst muss aber zwischen 1 und 247 liegen)
 - **Baud rate**: 9600, **Data bits**: 8, **Parity**: None, **Stop bits**: 1, **Flow control**: None
 
 ## Verdrahtung (RUT976, 6-poliger RS485-Klemmblock)
@@ -133,6 +144,8 @@ binary_sensor:
       name: "RUT Digitaleingang"
     isolated_input:
       name: "RUT isolierter Eingang"
+    connected:
+      name: "RUT verbunden"      # aus, wenn der Router am RS485-Bus nicht mehr antwortet
 
 switch:
   - platform: teltonika_rut
@@ -174,11 +187,14 @@ on_...:
 ```
 
 Rufnummer max. 20 Zeichen, Text max. 160 Zeichen (ASCII). Intern wird der Inhalt per
-FC16 in die Register 398 ff. geschrieben und der Versand über Register 397 ausgelöst.
+FC16 in die Register 398 ff. geschrieben und der Versand über Register 397 ausgelöst — aber nur,
+wenn der Router den Inhalt bestätigt hat. Scheitert einer der beiden Schritte, wird die SMS nicht
+wiederholt und im Log steht `SMS-Versand fehlgeschlagen`.
 
 ## GPS als device_tracker in Home Assistant
 
-Der Textsensor `gps_position` liefert `"lat,lon"`. In HA daraus einen Tracker machen:
+Der Textsensor `gps_position` liefert `"lat,lon"` und behält ohne GPS-Fix die letzte Position
+(`gps_latitude`/`gps_longitude` werden dann „unbekannt“). In HA daraus einen Tracker machen:
 
 ```yaml
 # HA configuration.yaml
@@ -227,6 +243,8 @@ Registertabelle der installierten RutOS-Version prüfen.
 - **Gar keine Antwort** (Log: `Keine Antwort vom RUT`): A/B vertauscht? D_P/R_P- und
   D_N/R_N-Brücken gesetzt (2-Draht)? Slave-ID im Router = `address` in der Config?
   Baudrate/Parität identisch? Modbus Serial Server im Router überhaupt aktiviert?
+- **Antworten kommen zu spät** (Log: `Stop waiting for response`): `send_wait_time` am
+  `modbus:`-Block erhöhen, der Hub bestimmt die Wartezeit (Standard 2000 ms).
 - **Sporadische Timeouts**: Terminierung (120 Ω an beiden Enden) und verdrilltes Kabel
   prüfen; bei langen Leitungen Baudrate senken.
 - **Exception-Fehler im Log**: Das Register existiert auf der Firmware nicht — den

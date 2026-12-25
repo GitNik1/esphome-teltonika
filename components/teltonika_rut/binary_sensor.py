@@ -1,6 +1,7 @@
 import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.components import binary_sensor
+from esphome.const import DEVICE_CLASS_CONNECTIVITY, ENTITY_CATEGORY_DIAGNOSTIC
 
 from . import CONF_TELTONIKA_RUT_ID, TeltonikaRUT
 
@@ -10,6 +11,10 @@ TYPES = {
     ),
     "isolated_input": binary_sensor.binary_sensor_schema(
         icon="mdi:electric-switch",
+    ),
+    "connected": binary_sensor.binary_sensor_schema(
+        device_class=DEVICE_CLASS_CONNECTIVITY,
+        entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
     ),
 }
 
