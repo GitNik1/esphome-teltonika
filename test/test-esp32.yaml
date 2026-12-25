@@ -134,6 +134,8 @@ binary_sensor:
       name: "RUT Digitaleingang"
     isolated_input:
       name: "RUT isolierter Eingang"
+    connected:
+      name: "RUT verbunden"
 
 switch:
   - platform: teltonika_rut

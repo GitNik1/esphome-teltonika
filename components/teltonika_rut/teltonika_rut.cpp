@@ -1,6 +1,7 @@
 #include "teltonika_rut.h"
 #include "esphome/core/log.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -10,27 +11,24 @@ namespace teltonika_rut {
 
 static const char *const TAG = "teltonika_rut";
 
-static const uint32_t RESPONSE_TIMEOUT_MS = 1500;
-static const uint8_t MAX_ATTEMPTS = 2;       // 1 Versuch + 1 Retry (nur Lesezugriffe)
-static const uint8_t FAILURES_FOR_WARNING = 3;
-static const uint8_t FC_READ_HOLDING = 0x03;
-static const uint8_t FC_WRITE_SINGLE = 0x06;
-static const uint8_t FC_WRITE_MULTIPLE = 0x10;
+// Wie lange auf eine Antwort gewartet wird, bestimmt der Modbus-Hub (send_wait_time)
+static const uint8_t MAX_ATTEMPTS = 2;  // 1 Versuch + 1 Retry
+static const uint8_t FAILURES_FOR_OFFLINE = 3;
 
 // Teltonika liefert 32-Bit-Werte big-endian: hohes Wort zuerst (ABCD)
-static uint16_t get_u16(const std::vector<uint8_t> &d, size_t reg) {
+static uint16_t get_u16(std::span<const uint8_t> d, size_t reg) {
   return (uint16_t(d[reg * 2]) << 8) | uint16_t(d[reg * 2 + 1]);
 }
-static uint32_t get_u32(const std::vector<uint8_t> &d, size_t reg) {
+static uint32_t get_u32(std::span<const uint8_t> d, size_t reg) {
   return (uint32_t(get_u16(d, reg)) << 16) | uint32_t(get_u16(d, reg + 1));
 }
-static float get_f32(const std::vector<uint8_t> &d, size_t reg) {
+static float get_f32(std::span<const uint8_t> d, size_t reg) {
   uint32_t raw = get_u32(d, reg);
   float f;
   std::memcpy(&f, &raw, sizeof(f));
   return f;
 }
-static std::string get_str(const std::vector<uint8_t> &d, size_t reg, size_t count) {
+static std::string get_str(std::span<const uint8_t> d, size_t reg, size_t count) {
   std::string s;
   for (size_t i = reg * 2; i < (reg + count) * 2 && i < d.size(); i++) {
     if (d[i] == 0)
@@ -39,7 +37,7 @@ static std::string get_str(const std::vector<uint8_t> &d, size_t reg, size_t cou
   }
   return s;
 }
-static void publish_u32(sensor::Sensor *s, const std::vector<uint8_t> &d, size_t reg) {
+static void publish_u32(sensor::Sensor *s, std::span<const uint8_t> d, size_t reg) {
   if (s != nullptr)
     s->publish_state((float) get_u32(d, reg));
 }
@@ -47,7 +45,7 @@ static void publish_u32(sensor::Sensor *s, const std::vector<uint8_t> &d, size_t
 // GPS-Geschwindigkeit ist je nach RutOS-Firmware float oder u32 (km/h). Ein Versions-
 // Register gibt es nicht, daher wertbasierte Erkennung: kleine Ganzzahlen ergeben als
 // float interpretiert Denormals nahe 0, echte floats liegen im plausiblen Bereich.
-static float parse_gps_speed(const std::vector<uint8_t> &d, size_t reg) {
+static float parse_gps_speed(std::span<const uint8_t> d, size_t reg) {
   const uint32_t u = get_u32(d, reg);
   if (u == 0)
     return 0.0f;
@@ -87,7 +85,7 @@ void TeltonikaRUT::update() {
   if (this->gps_speed_sensor_ != nullptr || this->gps_satellites_sensor_ != nullptr ||
       this->gps_accuracy_sensor_ != nullptr)
     this->enqueue_read_(Block::GPS_INFO, 179, 6);
-  if (this->state_switches_.count(201) != 0 || this->state_switches_.count(202) != 0)
+  if (this->has_state_switch_(201) || this->has_state_switch_(202))
     this->enqueue_read_(Block::OUTPUTS, 201, 2);
   if (this->active_sim_sensor_ != nullptr || this->sim_select_ != nullptr)
     this->enqueue_read_(Block::SIM, REG_SIM_SELECT, 1);
@@ -122,38 +120,8 @@ void TeltonikaRUT::update() {
 }
 
 void TeltonikaRUT::loop() {
-  if (this->busy_) {
-    if (millis() - this->last_send_ > RESPONSE_TIMEOUT_MS) {
-      this->busy_ = false;
-      if (!this->queue_.empty()) {
-        const Request &req = this->queue_.front();
-        if (!req.write && this->attempts_ < MAX_ATTEMPTS) {
-          ESP_LOGW(TAG, "Keine Antwort vom RUT (Register %u), wiederhole", req.addr + 1);
-          // Anfrage bleibt vorn in der Queue und wird erneut gesendet
-        } else {
-          ESP_LOGW(TAG, "Keine Antwort vom RUT (Register %u), Anfrage verworfen", req.addr + 1);
-          this->queue_.erase(this->queue_.begin());
-          this->attempts_ = 0;
-          this->handle_failure_(false);
-        }
-      }
-    }
-    return;
-  }
-  if (!this->queue_.empty())
+  if (!this->busy_ && !this->queue_.empty())
     this->send_next_();
-}
-
-void TeltonikaRUT::handle_failure_(bool responded) {
-  if (responded) {
-    this->failed_requests_ = 0;
-    this->status_clear_warning();
-    return;
-  }
-  if (this->failed_requests_ < 255)
-    this->failed_requests_++;
-  if (this->failed_requests_ >= FAILURES_FOR_WARNING)
-    this->status_set_warning("RUT antwortet nicht am RS485-Bus");
 }
 
 void TeltonikaRUT::enqueue_read_(Block block, uint16_t addr, uint16_t count) {
@@ -162,91 +130,249 @@ void TeltonikaRUT::enqueue_read_(Block block, uint16_t addr, uint16_t count) {
   req.block = block;
   req.addr = addr;
   req.count = count;
-  this->queue_.push_back(req);
+  this->queue_.push_back(std::move(req));
+}
+
+// Schreibzugriffe kommen vor alle wartenden Lesezugriffe, aber hinter die laufende Anfrage und
+// hinter bereits wartende Schreibzugriffe: Befehle muessen in ihrer Reihenfolge ankommen.
+void TeltonikaRUT::enqueue_write_(Request req) {
+  req.write = true;
+  auto pos = this->queue_.begin();
+  if (this->busy_ && pos != this->queue_.end())
+    ++pos;
+  while (pos != this->queue_.end() && pos->write)
+    ++pos;
+  this->queue_.insert(pos, std::move(req));
 }
 
 void TeltonikaRUT::queue_write(uint16_t reg, uint16_t value) {
   Request req;
-  req.write = true;
   req.addr = reg;
-  req.count = 1;
   req.value = value;
-  this->queue_.insert(this->queue_.begin() + this->priority_pos_(), req);
+  // Geht nur die Antwort verloren, darf ein Neustart oder "SIM wechseln" nicht doppelt laufen
+  req.retry = reg != REG_REBOOT && !(reg == REG_SIM_SELECT && value == 0);
+  this->enqueue_write_(std::move(req));
 }
 
 void TeltonikaRUT::send_sms(const std::string &phone, const std::string &message) {
   ESP_LOGI(TAG, "Sende SMS an %s (%u Zeichen)", phone.c_str(), (unsigned) message.size());
-  // Inhalt: 10 Register Rufnummer + 80 Register Text (ASCII, 2 Zeichen je Register)
+  // Inhalt: 10 Register Rufnummer + 80 Register Text (ASCII, 2 Zeichen je Register, erstes im High-Byte)
   Request content;
-  content.write = true;
   content.addr = REG_SMS_CONTENT;
-  content.count = 90;
-  content.payload.assign(180, 0);
+  content.payload.assign(90, 0);
+  auto put_char = [&content](size_t pos, char c) {
+    content.payload[pos / 2] |= uint16_t(uint8_t(c)) << (pos % 2 == 0 ? 8 : 0);
+  };
   for (size_t i = 0; i < phone.size() && i < 20; i++)
-    content.payload[i] = (uint8_t) phone[i];
+    put_char(i, phone[i]);
   for (size_t i = 0; i < message.size() && i < 160; i++)
-    content.payload[20 + i] = (uint8_t) message[i];
+    put_char(20 + i, message[i]);
 
+  // Der Trigger verschickt, was gerade in den Inhaltsregistern steht. Er darf daher nur nach
+  // bestaetigtem Inhalt raus und wird nicht wiederholt (sonst ginge die SMS evtl. doppelt raus).
   Request trigger;
-  trigger.write = true;
   trigger.addr = REG_SMS_TRIGGER;
-  trigger.count = 1;
   trigger.value = 1;
+  trigger.retry = false;
+  trigger.needs_previous = true;
 
-  const size_t pos = this->priority_pos_();
-  this->queue_.insert(this->queue_.begin() + pos, content);
-  this->queue_.insert(this->queue_.begin() + pos + 1, trigger);
+  this->enqueue_write_(std::move(content));
+  this->enqueue_write_(std::move(trigger));
 }
 
 void TeltonikaRUT::send_next_() {
-  if (this->busy_ || this->queue_.empty())
-    return;
-  const auto &req = this->queue_.front();
-  if (req.write) {
-    if (!req.payload.empty()) {
-      this->send(FC_WRITE_MULTIPLE, req.addr, req.count, (uint8_t) req.payload.size(), req.payload.data());
-    } else {
-      uint8_t payload[2] = {uint8_t(req.value >> 8), uint8_t(req.value & 0xFF)};
-      this->send(FC_WRITE_SINGLE, req.addr, 1, 2, payload);
-    }
+  const Request &req = this->queue_.front();
+  bool accepted;
+  if (!req.write) {
+    accepted = this->read_holding_registers(req.addr, req.count);
+  } else if (!req.payload.empty()) {
+    accepted = this->write_multiple_registers(req.addr, req.payload);
   } else {
-    this->send(FC_READ_HOLDING, req.addr, req.count);
+    accepted = this->write_single_register(req.addr, req.value);
   }
-  this->attempts_++;
-  this->busy_ = true;
-  this->last_send_ = millis();
+  if (accepted) {
+    this->busy_ = true;
+    return;
+  }
+  // Abgelehnte Anfragen meldet der Hub nicht mehr zurueck
+  ESP_LOGW(TAG, "Modbus-Hub hat die Anfrage abgelehnt (Register %u)", req.addr + 1);
+  const Request rejected = this->finish_current_();
+  if (rejected.write)
+    this->write_failed_(rejected);
 }
 
-void TeltonikaRUT::on_modbus_data(const std::vector<uint8_t> &data) {
-  if (this->queue_.empty())
-    return;
-  Request req = this->queue_.front();
+bool TeltonikaRUT::is_current_(std::span<const uint8_t> request_pdu) const {
+  // PDU: Funktionscode, Startadresse (big-endian), ...
+  if (!this->busy_ || this->queue_.empty() || request_pdu.size() < 3)
+    return false;
+  const uint16_t addr = (uint16_t(request_pdu[1]) << 8) | uint16_t(request_pdu[2]);
+  return addr == this->queue_.front().addr;
+}
+
+Request TeltonikaRUT::finish_current_() {
+  Request req = std::move(this->queue_.front());
   this->queue_.erase(this->queue_.begin());
   this->busy_ = false;
   this->attempts_ = 0;
-  this->handle_failure_(true);
-
-  if (req.write)
-    return;  // FC6/FC16-Echo, nichts zu parsen
-
-  if (data.size() < size_t(req.count) * 2) {
-    ESP_LOGW(TAG, "Antwort zu kurz: %u statt %u Bytes (Register %u)", (unsigned) data.size(),
-             (unsigned) (req.count * 2), req.addr + 1);
-    return;
-  }
-  this->parse_read_(req, data);
+  return req;
 }
 
-void TeltonikaRUT::on_modbus_error(uint8_t function_code, uint8_t exception_code) {
-  if (!this->queue_.empty()) {
-    ESP_LOGW(TAG, "Modbus-Fehler: FC=0x%02X Exception=0x%02X (Register %u)", function_code, exception_code,
-             this->queue_.front().addr + 1);
-    this->queue_.erase(this->queue_.begin());
+void TeltonikaRUT::on_response(std::span<const uint8_t> request_pdu, std::span<const uint8_t> response_pdu) {
+  if (!this->is_current_(request_pdu))
+    return;
+  const Request req = this->finish_current_();
+  this->handle_online_();
+
+  if (req.write) {
+    if (req.payload.empty()) {
+      this->publish_switch_(req.addr, req.value != 0);
+      if (req.addr == REG_SIM_SELECT)
+        this->publish_sim_(req.value);
+    }
+    if (req.addr == REG_SMS_TRIGGER)
+      ESP_LOGI(TAG, "SMS vom Router angenommen");
+    return;
   }
-  this->busy_ = false;
-  this->attempts_ = 0;
+
+  // PDU: Funktionscode, Byte-Anzahl, Registerdaten
+  if (response_pdu.size() != 2 + size_t(req.count) * 2) {
+    ESP_LOGW(TAG, "Unerwartete Antwortlaenge: %u statt %u Bytes (Register %u)", (unsigned) response_pdu.size(),
+             (unsigned) (2 + req.count * 2), req.addr + 1);
+    return;
+  }
+  this->parse_read_(req, response_pdu.subspan(2));
+}
+
+void TeltonikaRUT::on_error(std::span<const uint8_t> request_pdu, modbus::ExceptionCode exception_code) {
+  if (!this->is_current_(request_pdu))
+    return;
+  const Request req = this->finish_current_();
   // Exception = Geraet hat geantwortet, der Bus funktioniert
-  this->handle_failure_(true);
+  this->handle_online_();
+  ESP_LOGW(TAG, "Modbus-Fehler: FC=0x%02X Exception=0x%02X (Register %u)", request_pdu[0],
+           static_cast<uint8_t>(exception_code), req.addr + 1);
+  if (req.write)
+    this->write_failed_(req);
+}
+
+bool TeltonikaRUT::on_no_response(std::span<const uint8_t> request_pdu) {
+  if (!this->is_current_(request_pdu))
+    return false;
+  this->attempts_++;
+  if (this->queue_.front().retry && this->attempts_ < MAX_ATTEMPTS) {
+    ESP_LOGW(TAG, "Keine Antwort vom RUT (Register %u), wiederhole", this->queue_.front().addr + 1);
+    return true;  // der Hub sendet dieselbe Anfrage erneut
+  }
+  const Request req = this->finish_current_();
+  ESP_LOGW(TAG, "Keine Antwort vom RUT (Register %u), Anfrage verworfen", req.addr + 1);
+  if (req.write)
+    this->write_failed_(req);
+  this->handle_no_response_();
+  return false;
+}
+
+void TeltonikaRUT::on_not_sent(std::span<const uint8_t> request_pdu) {
+  // Hub-Queue wurde von aussen geleert: Anfrage bleibt vorn und wird aus loop() neu eingereiht
+  if (this->is_current_(request_pdu))
+    this->busy_ = false;
+}
+
+void TeltonikaRUT::write_failed_(const Request &req) {
+  if (req.addr == REG_SMS_CONTENT || req.addr == REG_SMS_TRIGGER) {
+    ESP_LOGE(TAG, "SMS-Versand fehlgeschlagen");
+  } else {
+    ESP_LOGE(TAG, "Schreiben von Wert %u in Register %u fehlgeschlagen", req.value, req.addr + 1);
+  }
+  if (!this->queue_.empty() && this->queue_.front().needs_previous)
+    this->queue_.erase(this->queue_.begin());
+}
+
+void TeltonikaRUT::handle_online_() {
+  this->failed_requests_ = 0;
+  this->offline_ = false;
+  this->status_clear_warning();
+  if (this->connected_binary_sensor_ != nullptr)
+    this->connected_binary_sensor_->publish_state(true);
+}
+
+void TeltonikaRUT::handle_no_response_() {
+  if (this->failed_requests_ < FAILURES_FOR_OFFLINE)
+    this->failed_requests_++;
+  if (this->failed_requests_ < FAILURES_FOR_OFFLINE)
+    return;
+  if (!this->offline_) {
+    this->offline_ = true;
+    this->status_set_warning("RUT antwortet nicht am RS485-Bus");
+    this->invalidate_states_();
+    if (this->connected_binary_sensor_ != nullptr)
+      this->connected_binary_sensor_->publish_state(false);
+  }
+  // Rest des Zyklus sparen: der naechste update() prueft mit dem ersten Block, ob der Router wieder da
+  // ist. Dann auch die langsamen Bloecke sofort lesen, ihre Werte sind jetzt unbekannt.
+  this->queue_.erase(
+      std::remove_if(this->queue_.begin(), this->queue_.end(), [](const Request &req) { return !req.write; }),
+      this->queue_.end());
+  this->slow_polled_once_ = false;
+}
+
+void TeltonikaRUT::invalidate_states_() {
+  sensor::Sensor *const sensors[] = {
+      this->uptime_sensor_,
+      this->signal_strength_sensor_,
+      this->temperature_sensor_,
+      this->analog_input_sensor_,
+      this->active_sim_sensor_,
+      this->gps_latitude_sensor_,
+      this->gps_longitude_sensor_,
+      this->gps_speed_sensor_,
+      this->gps_satellites_sensor_,
+      this->gps_accuracy_sensor_,
+      this->router_time_sensor_,
+      this->data_rx_today_sensor_,
+      this->data_tx_today_sensor_,
+      this->data_rx_week_sensor_,
+      this->data_tx_week_sensor_,
+      this->data_rx_month_sensor_,
+      this->data_tx_month_sensor_,
+      this->data_rx_24h_sensor_,
+      this->data_tx_24h_sensor_,
+      this->data_rx_today_sim2_sensor_,
+      this->data_tx_today_sim2_sensor_,
+      this->data_rx_week_sim2_sensor_,
+      this->data_tx_week_sim2_sensor_,
+      this->data_rx_month_sim2_sensor_,
+      this->data_tx_month_sim2_sensor_,
+      this->data_rx_24h_sim2_sensor_,
+      this->data_tx_24h_sim2_sensor_,
+  };
+  for (auto *s : sensors) {
+    if (s != nullptr)
+      s->publish_state(NAN);
+  }
+  if (this->digital_input_binary_sensor_ != nullptr)
+    this->digital_input_binary_sensor_->invalidate_state();
+  if (this->isolated_input_binary_sensor_ != nullptr)
+    this->isolated_input_binary_sensor_->invalidate_state();
+}
+
+bool TeltonikaRUT::has_state_switch_(uint16_t reg) const {
+  return std::any_of(this->state_switches_.begin(), this->state_switches_.end(),
+                     [reg](const auto &entry) { return entry.first == reg; });
+}
+
+void TeltonikaRUT::publish_switch_(uint16_t reg, bool state) {
+  for (const auto &entry : this->state_switches_) {
+    if (entry.first == reg)
+      entry.second->publish_state(state);
+  }
+}
+
+void TeltonikaRUT::publish_sim_(uint16_t sim) {
+  if (this->sim_select_ == nullptr || (sim != 1 && sim != 2))
+    return;
+  const char *label = sim == 2 ? "SIM 2" : "SIM 1";
+  if (this->sim_select_->current_option() != label)
+    this->sim_select_->publish_state(label);
 }
 
 void TeltonikaRUT::publish_text_(text_sensor::TextSensor *ts, const std::string &value) {
@@ -257,7 +383,7 @@ void TeltonikaRUT::publish_text_(text_sensor::TextSensor *ts, const std::string 
   ts->publish_state(value);
 }
 
-void TeltonikaRUT::parse_read_(const Request &req, const std::vector<uint8_t> &data) {
+void TeltonikaRUT::parse_read_(const Request &req, std::span<const uint8_t> data) {
   switch (req.block) {
     case Block::SYSTEM: {
       publish_u32(this->uptime_sensor_, data, 0);
@@ -298,12 +424,13 @@ void TeltonikaRUT::parse_read_(const Request &req, const std::vector<uint8_t> &d
     case Block::GPS_POS: {
       const float lat = get_f32(data, 0);
       const float lon = get_f32(data, 2);
+      // 0/0 heisst "kein Fix", nicht "Golf von Guinea"
+      const bool has_fix = std::isfinite(lat) && std::isfinite(lon) && (lat != 0.0f || lon != 0.0f);
       if (this->gps_latitude_sensor_ != nullptr)
-        this->gps_latitude_sensor_->publish_state(lat);
+        this->gps_latitude_sensor_->publish_state(has_fix ? lat : NAN);
       if (this->gps_longitude_sensor_ != nullptr)
-        this->gps_longitude_sensor_->publish_state(lon);
-      if (this->gps_position_text_sensor_ != nullptr && std::isfinite(lat) && std::isfinite(lon) &&
-          (lat != 0.0f || lon != 0.0f)) {
+        this->gps_longitude_sensor_->publish_state(has_fix ? lon : NAN);
+      if (this->gps_position_text_sensor_ != nullptr && has_fix) {
         char buf[32];
         std::snprintf(buf, sizeof(buf), "%.6f,%.6f", lat, lon);
         this->publish_text_(this->gps_position_text_sensor_, buf);
@@ -341,28 +468,24 @@ void TeltonikaRUT::parse_read_(const Request &req, const std::vector<uint8_t> &d
       break;
     }
     case Block::OUTPUTS: {
-      auto it = this->state_switches_.find(201);
-      if (it != this->state_switches_.end())
-        it->second->publish_state(get_u16(data, 0) != 0);
-      it = this->state_switches_.find(202);
-      if (it != this->state_switches_.end())
-        it->second->publish_state(get_u16(data, 1) != 0);
+      this->publish_switch_(201, get_u16(data, 0) != 0);
+      this->publish_switch_(202, get_u16(data, 1) != 0);
       break;
     }
     case Block::SIM: {
       const uint16_t sim = get_u16(data, 0);
       if (this->active_sim_sensor_ != nullptr)
         this->active_sim_sensor_->publish_state((float) sim);
-      if (this->sim_select_ != nullptr && (sim == 1 || sim == 2)) {
-        const std::string label = sim == 2 ? "SIM 2" : "SIM 1";
-        if (this->sim_select_->state != label)
-          this->sim_select_->publish_state(label);
-      }
+      this->publish_sim_(sim);
       break;
     }
     case Block::IMEI: {
-      this->publish_text_(this->imei_text_sensor_, get_str(data, 0, 8));
-      this->imei_read_ = true;
+      // Kurz nach dem Booten kann die IMEI noch leer sein: dann im naechsten Zyklus erneut lesen
+      const std::string imei = get_str(data, 0, 8);
+      if (!imei.empty()) {
+        this->publish_text_(this->imei_text_sensor_, imei);
+        this->imei_read_ = true;
+      }
       break;
     }
     case Block::IMSI: {
@@ -404,6 +527,7 @@ void TeltonikaRUT::dump_config() {
   LOG_TEXT_SENSOR("  ", "GPS-Position", this->gps_position_text_sensor_);
   LOG_BINARY_SENSOR("  ", "Digitaler Eingang", this->digital_input_binary_sensor_);
   LOG_BINARY_SENSOR("  ", "Isolierter Eingang", this->isolated_input_binary_sensor_);
+  LOG_BINARY_SENSOR("  ", "Verbindung", this->connected_binary_sensor_);
 }
 
 }  // namespace teltonika_rut
